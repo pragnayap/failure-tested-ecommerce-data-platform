@@ -1,40 +1,52 @@
 # Failure-Tested E-Commerce Data Platform
 
-A local data pipeline for a simulated online store. This first step sends typed order events to Kafka.
+A local data pipeline for a simulated online store. The order event generator currently runs locally and is not connected to Kafka yet.
 
 ## Setup
 
-Requires Docker and Python 3.11 or newer.
+Requires Python 3.11 or newer.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-docker compose up -d --wait
 ```
 
 ## Run
 
-Start with the tests, then send 20 orders:
-
 ```bash
 python -m pytest
-python generator.py --limit 20
+python generator.py
 ```
 
-Read the orders back from Kafka:
+The generator prints one JSON event per line. By default it prints 20 normal events at 5 events per second.
+
+| Option | Meaning |
+| --- | --- |
+| `--normal` | Number of normal events, default 20 |
+| `--duplicate` | Extra exact copies of normal events, with the same `event_id` |
+| `--late` | Extra events created one day after they happened, sent in arrival order |
+| `--malformed` | Extra events that break the event rules |
+| `--rate` | Events per second, default 5 |
+
+For example:
 
 ```bash
-docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders --from-beginning --max-messages 20
+python generator.py --normal 20 --duplicate 2 --late 2 --malformed 5 --rate 10
 ```
 
-Leave out `--limit` to send every order. `--delay` sets the seconds between orders and defaults to 0.1.
+## Events
 
-Stop Kafka and clear its data:
+`order_event.py` defines the fields and rules. Each order event covers one product line, so an order with three products has three `order_created` events with the same `order_id`.
 
-```bash
-docker compose down
-```
+| Type | Meaning |
+| --- | --- |
+| `order_created` | A product line was ordered |
+| `order_updated` | The quantity of the line changed to the new value |
+| `order_cancelled` | The line was cancelled |
+| `customer_updated` | The customer changed. Order fields are null |
+
+`event_time` is when the event happened in the store. `created_at` is when its record was created. Both use the dates of the historical data. Orders come from the dataset. Updates, cancellations and customer changes are simulated.
 
 ## Data
 
@@ -48,9 +60,9 @@ To rebuild it, download the dataset, save the Excel file as `data/online_retail_
 
 | Field | Definition |
 | --- | --- |
-| `product_revenue` | Quantity multiplied by unit price for product lines |
-| `postage_amount` | Quantity multiplied by unit price for postage lines, codes `POST` (postage) and `C2` (carriage) |
-| `manual_charge_amount` | Quantity multiplied by unit price for manual charge lines, code `M` |
+| `product_revenue` | Quantity multiplied by price for product lines |
+| `postage_amount` | Quantity multiplied by price for postage lines, codes `POST` (postage) and `C2` (carriage) |
+| `manual_charge_amount` | Quantity multiplied by price for manual charge lines, code `M` |
 | `gross_invoice_value` | `product_revenue` plus `postage_amount` plus `manual_charge_amount` |
 
-The total printed by `generator.py` is the gross invoice value. The separate fields will be calculated in the warehouse.
+These fields will be calculated in the warehouse.
