@@ -137,6 +137,8 @@ airflow db migrate
 
 `airflow db migrate` creates the local SQLite metadata database in `.airflow/`. Both `.venv-airflow/` and `.airflow/` are ignored by Git. Set the three `export` variables again in every new terminal. Activating the environment is optional: you can call `.venv-airflow/bin/airflow` directly instead.
 
+> **`AIRFLOW_HOME` must point at this project's `.airflow` folder.** Airflow reads `AIRFLOW_HOME` from your shell, and the default is `~/airflow`. If you have another Airflow install there, Airflow loads that install's `airflow.cfg` instead of this project's. A configuration written for a different Airflow version can make the import fail partway through. The result is a misleading error such as `Table 'xcom' is already defined for this MetaData instance`, or a DAG list that does not show `ecommerce_pipeline`. Check with `echo $AIRFLOW_HOME` before running any `airflow` command. `tests/test_dag.py` sets `AIRFLOW_HOME` itself, so the tests do not depend on your shell. The `airflow` commands you type do.
+
 ### Run
 
 With the environment variables set, start the scheduler in one terminal and trigger the DAG from another:
@@ -195,3 +197,17 @@ python -m pytest                                        # skips test_dag.py when
 ### Current limitation
 
 The controlled-failure retry was run live with `airflow dags test` against Kafka, RustFS and DuckDB, and the success path of `record_pipeline_status` was verified there. The path where a task really fails is not fully exercised live. The code that writes a `failed` row is unit-tested (`tests/test_pipeline_steps.py`), but the DAG function that detects the failed tasks and fails the run has not been run in a live Airflow run. The scheduler flow (`airflow scheduler`, `airflow dags unpause`, `airflow dags trigger`) was also not run live, only `airflow dags test`.
+
+## Dashboard
+
+A read-only Streamlit dashboard shows the state of the warehouse. It reads `data/warehouse.duckdb` (or the file named by the `WAREHOUSE_PATH` environment variable) and does not write to it.
+
+```bash
+streamlit run dashboard.py
+```
+
+It shows the daily order count, product revenue and cancelled orders, with postage and manual charges in a separate table. It also shows the quarantined, duplicate and late event counts, the latest successful pipeline run, and the latest failed run with whether a later run recovered it.
+
+- The counts come from `pipeline_issues` (quarantined and duplicate) and `clean_orders` (late events, using the same one-hour rule as the pipeline). The run status comes from `pipeline_runs`.
+- If the database file is missing, locked by a running pipeline, or has no data yet, the page says so instead of failing.
+- A task that fails and then succeeds on an Airflow retry counts as a successful run, so it does not appear as a failure. Only runs that end in failure are listed.
