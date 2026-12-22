@@ -43,3 +43,11 @@ CREATE TABLE IF NOT EXISTS pipeline_issues (
     reason      VARCHAR,
     detected_at TIMESTAMP DEFAULT current_timestamp
 );
+
+-- One row per Airflow DAG run, written by the record_pipeline_status task.
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id       VARCHAR PRIMARY KEY,
+    status       VARCHAR NOT NULL,   -- success | failed
+    failed_tasks VARCHAR,
+    recorded_at  TIMESTAMP DEFAULT current_timestamp
+);

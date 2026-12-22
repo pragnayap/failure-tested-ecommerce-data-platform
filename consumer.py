@@ -108,6 +108,34 @@ def process(consumer, client, max_idle_seconds=10, max_messages=None, on_valid=N
     return accepted, rejected
 
 
+def consume_batch(bootstrap_servers, topic, rustfs_url, group_id, warehouse_path, max_idle_seconds):
+    """Read the topic until idle: validate, quarantine, load into DuckDB, write the report.
+    Returns (accepted, rejected, tracker)."""
+    consumer = None
+    warehouse = None
+    try:
+        client = make_rustfs_client(rustfs_url)
+        consumer = make_consumer(bootstrap_servers, topic, group_id)
+        tracker = EventTracker()
+        warehouse = Warehouse(warehouse_path)
+
+        def on_valid(event):
+            tracker.add(event)
+            warehouse.load_valid(event)
+
+        accepted, rejected = process(
+            consumer, client, max_idle_seconds, on_valid=on_valid, on_reject=warehouse.record_rejected
+        )
+        ensure_bucket(client, "reports")
+        write_report(client, tracker)
+        return accepted, rejected, tracker
+    finally:
+        if warehouse:
+            warehouse.close()
+        if consumer:
+            consumer.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Validate events from Kafka and quarantine bad ones")
     parser.add_argument("--bootstrap-servers", default=BOOTSTRAP_SERVERS)
@@ -118,32 +146,23 @@ def main():
     parser.add_argument("--max-idle-seconds", type=float, default=10)
     args = parser.parse_args()
 
-    consumer = None
     try:
-        client = make_rustfs_client(args.rustfs_url)
-        consumer = make_consumer(args.bootstrap_servers, args.topic, args.group_id)
-        tracker = EventTracker()
-        warehouse = Warehouse(args.warehouse)
-
-        def on_valid(event):
-            tracker.add(event)
-            warehouse.load_valid(event)
-
-        accepted, rejected = process(
-            consumer, client, args.max_idle_seconds, on_valid=on_valid, on_reject=warehouse.record_rejected
+        accepted, rejected, tracker = consume_batch(
+            args.bootstrap_servers,
+            args.topic,
+            args.rustfs_url,
+            args.group_id,
+            args.warehouse,
+            args.max_idle_seconds,
         )
+        warehouse = Warehouse(args.warehouse)
         warehouse.build_summary()
         failed_checks = warehouse.run_checks()
         warehouse.close()
-        ensure_bucket(client, "reports")
-        write_report(client, tracker)
     except KeyboardInterrupt:
         sys.exit("Stopped")
     except Exception as error:  # connection problems to RustFS or Kafka
         sys.exit(f"Error: {error}")
-    finally:
-        if consumer:
-            consumer.close()
 
     print(f"Accepted {accepted} events, rejected {rejected} (quarantined in {BUCKET})")
     print(json.dumps(tracker.summary(), indent=2))

@@ -108,3 +108,90 @@ The line type comes from the product code (`StockCode`). Any code not listed is 
 | `product` | everything else | Counted in `product_revenue` |
 
 The seed data only contains `POST`, `C2` and `M`. The other codes are included as likely non-product codes and have not been checked against the seed data. The mapping is defined in `warehouse.py`.
+
+## Airflow orchestration
+
+The `ecommerce_pipeline` DAG (`dags/ecommerce_pipeline.py`) runs the pipeline as a scheduled batch. Airflow runs locally on your machine. Kafka and RustFS keep running in Docker (`docker compose up -d`). Airflow is not run in Docker because the Kafka container advertises `localhost:9092`, which other containers cannot reach.
+
+Airflow does not run the consumer continuously. Each run reads what is on the topic, then stops. The tasks call the project's `.venv` Python and dbt, so Airflow's dependencies stay in their own environment.
+
+### Setup
+
+Airflow 2.10.5 is installed in its own virtual environment, separate from `.venv`. Create `.venv-airflow` once, using the constraints file published for Airflow 2.10.5 and Python 3.9:
+
+```bash
+python3 -m venv .venv-airflow
+.venv-airflow/bin/pip install "apache-airflow==2.10.5" pytest \
+  --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.9.txt
+```
+
+Activate it, and set the Airflow home and DAG folder from the project root:
+
+```bash
+source .venv-airflow/bin/activate
+export AIRFLOW_HOME=$PWD/.airflow
+export AIRFLOW__CORE__DAGS_FOLDER=$PWD/dags
+export AIRFLOW__CORE__LOAD_EXAMPLES=False
+airflow db migrate
+```
+
+`airflow db migrate` creates the local SQLite metadata database in `.airflow/`. Both `.venv-airflow/` and `.airflow/` are ignored by Git. Set the three `export` variables again in every new terminal. Activating the environment is optional: you can call `.venv-airflow/bin/airflow` directly instead.
+
+### Run
+
+With the environment variables set, start the scheduler in one terminal and trigger the DAG from another:
+
+```bash
+airflow scheduler                          # terminal 1, keep it running
+airflow dags unpause ecommerce_pipeline    # terminal 2, DAGs start paused
+airflow dags trigger ecommerce_pipeline    # run it now instead of waiting for the hourly schedule
+airflow dags list-runs -d ecommerce_pipeline
+```
+
+The DAG runs hourly (`@hourly`), does not backfill, and allows one run at a time because DuckDB has a single writer. Stop the consumer and any other process that has `data/warehouse.duckdb` open before a run.
+
+To run the whole DAG once in the foreground without the scheduler:
+
+```bash
+airflow dags test ecommerce_pipeline
+```
+
+### Task order
+
+| Task | What it does |
+| --- | --- |
+| `process_kafka_events` | Reads the topic until idle. Quarantines malformed events in RustFS, deduplicates, and loads accepted events into DuckDB |
+| `build_daily_summary` | Rebuilds `daily_order_summary` from `clean_orders` |
+| `dbt_run` | Builds the dbt models in `ecommerce_dbt/` |
+| `dbt_test` | Runs the dbt tests |
+| `warehouse_checks` | Runs the SQL data-quality checks in `sql/checks.sql` |
+| `record_pipeline_status` | Saves the outcome of the run in the `pipeline_runs` table |
+
+The tasks run one after another in this order. Reading, validating and loading happen in a single pass in `process_kafka_events`, so loading into DuckDB is not a separate task.
+
+### Retries and pipeline status
+
+- `process_kafka_events` retries up to 2 times, waiting 10 seconds between attempts. The other tasks do not retry. A failed task stops everything after it, except `record_pipeline_status`.
+- `record_pipeline_status` runs even when earlier tasks fail. It writes one row per run to `pipeline_runs` with the run id, `success` or `failed`, and the names of the failed tasks. Running the same run id again replaces its row. If anything failed, the task then fails itself so that the Airflow run shows as failed.
+- To see a retry, make the first attempt fail on purpose. The first attempt fails, the task waits and retries, and the second attempt succeeds:
+
+```bash
+airflow dags test ecommerce_pipeline --conf '{"fail_first_attempts": 1}'
+```
+
+Check the recorded status with:
+
+```bash
+python -c "import duckdb; print(duckdb.connect('data/warehouse.duckdb', read_only=True).execute('select * from pipeline_runs').fetchall())"
+```
+
+### Tests
+
+```bash
+.venv-airflow/bin/python -m pytest tests/test_dag.py    # DAG structure, needs Airflow
+python -m pytest                                        # skips test_dag.py when Airflow is not installed
+```
+
+### Current limitation
+
+The controlled-failure retry was run live with `airflow dags test` against Kafka, RustFS and DuckDB, and the success path of `record_pipeline_status` was verified there. The path where a task really fails is not fully exercised live. The code that writes a `failed` row is unit-tested (`tests/test_pipeline_steps.py`), but the DAG function that detects the failed tasks and fails the run has not been run in a live Airflow run. The scheduler flow (`airflow scheduler`, `airflow dags unpause`, `airflow dags trigger`) was also not run live, only `airflow dags test`.

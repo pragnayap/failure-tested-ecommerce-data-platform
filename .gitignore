@@ -6,3 +6,5 @@ data/*.xlsx
 data/
 ecommerce_dbt/target/
 ecommerce_dbt/logs/
+.venv-airflow/
+.airflow/
