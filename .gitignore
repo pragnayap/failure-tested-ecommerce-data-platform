@@ -2,9 +2,11 @@
 __pycache__/
 .pytest_cache/
 .DS_Store
-data/*.xlsx
-data/
+# Ignore generated data and the original Excel file, but keep the small derived seed file.
+data/*
+!data/seed_orders.csv
 ecommerce_dbt/target/
 ecommerce_dbt/logs/
+ecommerce_dbt/.user.yml
 .venv-airflow/
 .airflow/
