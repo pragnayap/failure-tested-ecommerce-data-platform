@@ -1,10 +1,17 @@
 # Failure-Tested E-Commerce Data Platform
 
-A local data pipeline for a simulated online store. The order event generator currently runs locally and is not connected to Kafka yet.
+A local data pipeline for a simulated online store.
+
+1. The generator (`generator.py`) builds typed order events from a seed dataset, including duplicate, late and malformed scenarios.
+2. The producer (`producer.py`) validates each event against `OrderEvent` and publishes the valid ones as JSON to the Kafka topic `ecommerce_events`.
+3. The consumer (`consumer.py`) reads the topic and validates every message. Malformed messages are written to a quarantine bucket in RustFS with the rejection reason. Valid events are deduplicated by `event_id`, and the first copy is loaded into DuckDB.
+4. DuckDB holds the raw events, clean orders, a daily order summary and a table of pipeline issues. The consumer also writes a summary of duplicate and late-event counts to RustFS.
+
+Kafka and RustFS run locally in Docker. The consumer writes to `data/warehouse.duckdb` and to the RustFS buckets `quarantine` and `reports`.
 
 ## Setup
 
-Requires Python 3.11 or newer.
+Requires Python 3.9 or newer and Docker.
 
 ```bash
 python3 -m venv .venv
@@ -15,9 +22,25 @@ pip install -r requirements.txt
 ## Run
 
 ```bash
+docker compose up -d      # Kafka on :9092, RustFS on :9000
 python -m pytest
 python generator.py
 ```
+
+The tests in `tests/test_integration.py` use the running Kafka and RustFS services. They are skipped if the services are not running.
+
+### Publish and consume
+
+```bash
+python producer.py --count 20    # publish valid test events to ecommerce_events
+python consumer.py               # validate, quarantine, deduplicate and load into DuckDB
+```
+
+`producer.py` accepts `--count`, `--topic` and `--bootstrap-servers`. `consumer.py` accepts `--topic`, `--bootstrap-servers`, `--rustfs-url`, `--group-id`, `--warehouse` and `--max-idle-seconds` (stop after this many seconds without messages, default 10). The consumer prints the duplicate and late-event counts and the result of the warehouse checks.
+
+The producer only publishes valid events, so malformed events reach the quarantine only if they are written to the topic by other means, as the integration tests do.
+
+### Generator
 
 The generator prints one JSON event per line. By default it prints 20 normal events at 5 events per second.
 
@@ -54,15 +77,34 @@ python generator.py --normal 20 --duplicate 2 --late 2 --malformed 5 --rate 10
 
 To rebuild it, download the dataset, save the Excel file as `data/online_retail_II.xlsx`, and run `python prepare_seed.py`.
 
-## Revenue definition
+## Warehouse and daily summary
 
-`product_revenue` is the primary revenue metric. Postage and manual charges are reported separately.
+Validated, non-duplicate order events are loaded into DuckDB (`data/warehouse.duckdb`). The SQL is in `sql/`. `daily_order_summary` has one row per business date. The business date is the UTC date of `event_time`, never the Kafka arrival time.
 
-| Field | Definition |
+| Column | Definition |
 | --- | --- |
-| `product_revenue` | Quantity multiplied by price for product lines |
-| `postage_amount` | Quantity multiplied by price for postage lines, codes `POST` (postage) and `C2` (carriage) |
-| `manual_charge_amount` | Quantity multiplied by price for manual charge lines, code `M` |
-| `gross_invoice_value` | `product_revenue` plus `postage_amount` plus `manual_charge_amount` |
+| `order_count` | Distinct `order_id` values among `order_created` events on that date |
+| `product_revenue` | Quantity multiplied by price for product lines of `order_created` events. Excludes postage and manual charges |
+| `postage_revenue` | Same calculation for postage lines |
+| `manual_charges` | Same calculation for manual charge lines |
+| `cancelled_order_count` | Distinct `order_id` values among `order_cancelled` events on that date |
 
-These fields will be calculated in the warehouse.
+Rules to be aware of:
+
+- `order_updated` events are stored in `clean_orders`, but they do not change revenue yet. Revenue uses the quantity from `order_created`.
+- Cancellations do not reduce revenue. A cancelled order's revenue stays on its original order date, and the cancellation is counted on the date of the cancel event.
+- Late events go into the date of their `event_time`, not the date they arrived.
+- Duplicates (same `event_id`) and quarantined events are never loaded into `clean_orders`. They are recorded in `raw_events` and `pipeline_issues`.
+- `customer_updated` events are kept in `raw_events` only, because they have no order fields.
+
+### Charge-code mapping
+
+The line type comes from the product code (`StockCode`). Any code not listed is a product.
+
+| Line type | Codes | Description |
+| --- | --- | --- |
+| `postage` | `POST`, `C2`, `DOT` | Postage and carriage |
+| `manual` | `M`, `D`, `BANK CHARGES`, `AMAZONFEE` | Manual and other non-product charges |
+| `product` | everything else | Counted in `product_revenue` |
+
+The seed data only contains `POST`, `C2` and `M`. The other codes are included as likely non-product codes and have not been checked against the seed data. The mapping is defined in `warehouse.py`.

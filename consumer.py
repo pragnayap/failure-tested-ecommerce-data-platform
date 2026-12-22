@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from order_event import OrderEvent
 from producer import BOOTSTRAP_SERVERS, TOPIC
 from report import EventTracker, write_report
+from warehouse import DEFAULT_PATH, Warehouse
 
 BUCKET = "quarantine"
 RUSTFS_URL = "http://localhost:9000"
@@ -77,7 +78,7 @@ def quarantine(client, message, reason, bucket=BUCKET):
     return key
 
 
-def process(consumer, client, max_idle_seconds=10, max_messages=None, on_valid=None):
+def process(consumer, client, max_idle_seconds=10, max_messages=None, on_valid=None, on_reject=None):
     """Read until the topic is idle (or max_messages). Returns (accepted, rejected)."""
     accepted = rejected = 0
     last_message = time.monotonic()
@@ -99,6 +100,8 @@ def process(consumer, client, max_idle_seconds=10, max_messages=None, on_valid=N
                 on_valid(event)
         else:
             quarantine(client, message, reason)  # if this fails, we stop uncommitted
+            if on_reject:
+                on_reject(message.value(), reason)
             rejected += 1
             print(f"Rejected offset {message.offset()}: {reason}", file=sys.stderr)
         consumer.commit(message=message)
@@ -111,6 +114,7 @@ def main():
     parser.add_argument("--topic", default=TOPIC)
     parser.add_argument("--rustfs-url", default=RUSTFS_URL)
     parser.add_argument("--group-id", default="event-validator")
+    parser.add_argument("--warehouse", default=DEFAULT_PATH, help="DuckDB file")
     parser.add_argument("--max-idle-seconds", type=float, default=10)
     args = parser.parse_args()
 
@@ -119,7 +123,18 @@ def main():
         client = make_rustfs_client(args.rustfs_url)
         consumer = make_consumer(args.bootstrap_servers, args.topic, args.group_id)
         tracker = EventTracker()
-        accepted, rejected = process(consumer, client, args.max_idle_seconds, on_valid=tracker.add)
+        warehouse = Warehouse(args.warehouse)
+
+        def on_valid(event):
+            tracker.add(event)
+            warehouse.load_valid(event)
+
+        accepted, rejected = process(
+            consumer, client, args.max_idle_seconds, on_valid=on_valid, on_reject=warehouse.record_rejected
+        )
+        warehouse.build_summary()
+        failed_checks = warehouse.run_checks()
+        warehouse.close()
         ensure_bucket(client, "reports")
         write_report(client, tracker)
     except KeyboardInterrupt:
@@ -132,6 +147,9 @@ def main():
 
     print(f"Accepted {accepted} events, rejected {rejected} (quarantined in {BUCKET})")
     print(json.dumps(tracker.summary(), indent=2))
+    if failed_checks:
+        sys.exit(f"Warehouse checks failed: {failed_checks}")
+    print("Warehouse checks passed")
 
 
 if __name__ == "__main__":

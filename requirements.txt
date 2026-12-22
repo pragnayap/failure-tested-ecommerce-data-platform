@@ -3,3 +3,4 @@ openpyxl
 pydantic
 pytest
 boto3
+duckdb

@@ -90,3 +90,48 @@ def test_duplicates_and_late_events_are_reported():
     assert report["duplicate_events"] == 1
     assert report["late_events"] == 1
     assert report["daily_counts"] == {"2009-12-01": {"order_created": 2}}
+
+
+def test_warehouse_loads_only_clean_non_duplicate_events():
+    from generator import make_late
+    from report import EventTracker
+    from warehouse import Warehouse
+
+    topic = f"it_events_{uuid.uuid4().hex[:8]}"
+    normal = create_event("order_created", 1, ROW)
+    payloads = [
+        json.dumps(normal),
+        json.dumps(normal),  # duplicate
+        json.dumps(make_late(create_event("order_created", 2, {**ROW, "Invoice": "1002"}))),  # late, still 2009-12-01
+        json.dumps({**normal, "quantity": -1}),  # quarantined
+        "not json",  # quarantined
+    ]
+    producer = make_producer()
+    for payload in payloads:
+        producer.produce(topic, value=payload)
+    assert producer.flush(10) == 0
+
+    warehouse = Warehouse(":memory:")
+    consumer = make_consumer(topic=topic, group_id=topic)
+    try:
+        process(
+            consumer,
+            make_rustfs_client(),
+            max_idle_seconds=10,
+            on_valid=warehouse.load_valid,
+            on_reject=warehouse.record_rejected,
+        )
+    finally:
+        consumer.close()
+    warehouse.build_summary()
+
+    con = warehouse.con
+    statuses = dict(con.execute("SELECT status, count(*) FROM raw_events GROUP BY status").fetchall())
+    assert statuses == {"accepted": 2, "duplicate": 1, "quarantined": 2}
+    assert con.execute("SELECT count(*) FROM clean_orders").fetchone()[0] == 2
+    assert con.execute("SELECT count(*) FROM pipeline_issues").fetchone()[0] == 3
+    assert con.execute(
+        "SELECT order_date::VARCHAR, order_count FROM daily_order_summary"
+    ).fetchall() == [("2009-12-01", 2)]
+    assert warehouse.run_checks() == []
+    warehouse.close()
