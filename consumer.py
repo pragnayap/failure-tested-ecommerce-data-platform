@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from order_event import OrderEvent
 from producer import BOOTSTRAP_SERVERS, TOPIC
+from report import EventTracker, write_report
 
 BUCKET = "quarantine"
 RUSTFS_URL = "http://localhost:9000"
@@ -40,11 +41,15 @@ def make_rustfs_client(endpoint_url=RUSTFS_URL, bucket=BUCKET):
         aws_secret_access_key="rustfsadmin",
         region_name="us-east-1",
     )
+    ensure_bucket(client, bucket)
+    return client
+
+
+def ensure_bucket(client, bucket):
     try:
         client.head_bucket(Bucket=bucket)
     except Exception:
         client.create_bucket(Bucket=bucket)
-    return client
 
 
 def validate(raw):
@@ -113,7 +118,10 @@ def main():
     try:
         client = make_rustfs_client(args.rustfs_url)
         consumer = make_consumer(args.bootstrap_servers, args.topic, args.group_id)
-        accepted, rejected = process(consumer, client, args.max_idle_seconds)
+        tracker = EventTracker()
+        accepted, rejected = process(consumer, client, args.max_idle_seconds, on_valid=tracker.add)
+        ensure_bucket(client, "reports")
+        write_report(client, tracker)
     except KeyboardInterrupt:
         sys.exit("Stopped")
     except Exception as error:  # connection problems to RustFS or Kafka
@@ -123,6 +131,7 @@ def main():
             consumer.close()
 
     print(f"Accepted {accepted} events, rejected {rejected} (quarantined in {BUCKET})")
+    print(json.dumps(tracker.summary(), indent=2))
 
 
 if __name__ == "__main__":
