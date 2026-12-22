@@ -1,0 +1,129 @@
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timezone
+
+from pydantic import ValidationError
+
+from order_event import OrderEvent
+from producer import BOOTSTRAP_SERVERS, TOPIC
+
+BUCKET = "quarantine"
+RUSTFS_URL = "http://localhost:9000"
+
+
+def make_consumer(bootstrap_servers=BOOTSTRAP_SERVERS, topic=TOPIC, group_id="event-validator"):
+    from confluent_kafka import Consumer
+
+    consumer = Consumer(
+        {
+            "bootstrap.servers": bootstrap_servers,
+            "group.id": group_id,
+            "auto.offset.reset": "earliest",
+            "enable.auto.commit": False,
+            "log_level": 0,
+        }
+    )
+    consumer.subscribe([topic])
+    return consumer
+
+
+def make_rustfs_client(endpoint_url=RUSTFS_URL, bucket=BUCKET):
+    """RustFS speaks the S3 API, so a plain boto3 client works."""
+    import boto3
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        aws_access_key_id="rustfsadmin",
+        aws_secret_access_key="rustfsadmin",
+        region_name="us-east-1",
+    )
+    try:
+        client.head_bucket(Bucket=bucket)
+    except Exception:
+        client.create_bucket(Bucket=bucket)
+    return client
+
+
+def validate(raw):
+    """Return (event, None) if valid, or (None, reason) if not."""
+    try:
+        return OrderEvent.model_validate_json(raw), None
+    except ValidationError as error:
+        problems = [f"{'.'.join(map(str, e['loc'])) or 'event'}: {e['msg']}" for e in error.errors()]
+        return None, "; ".join(problems)
+
+
+def quarantine(client, message, reason, bucket=BUCKET):
+    """Write the raw rejected message and the reason to RustFS."""
+    raw = message.value()
+    record = {
+        "reason": reason,
+        "raw_event": raw.decode("utf-8", errors="replace"),
+        "topic": message.topic(),
+        "partition": message.partition(),
+        "offset": message.offset(),
+        "rejected_at": datetime.now(timezone.utc).isoformat(),
+    }
+    key = f"{message.topic()}/partition-{message.partition()}/offset-{message.offset()}.json"
+    client.put_object(Bucket=bucket, Key=key, Body=json.dumps(record).encode("utf-8"))
+    return key
+
+
+def process(consumer, client, max_idle_seconds=10, max_messages=None, on_valid=None):
+    """Read until the topic is idle (or max_messages). Returns (accepted, rejected)."""
+    accepted = rejected = 0
+    last_message = time.monotonic()
+    while max_messages is None or accepted + rejected < max_messages:
+        message = consumer.poll(1.0)
+        if message is None:
+            if time.monotonic() - last_message > max_idle_seconds:
+                break
+            continue
+        if message.error():
+            print(f"Kafka error: {message.error()}", file=sys.stderr)
+            continue
+        last_message = time.monotonic()
+
+        event, reason = validate(message.value())
+        if event is not None:
+            accepted += 1
+            if on_valid:
+                on_valid(event)
+        else:
+            quarantine(client, message, reason)  # if this fails, we stop uncommitted
+            rejected += 1
+            print(f"Rejected offset {message.offset()}: {reason}", file=sys.stderr)
+        consumer.commit(message=message)
+    return accepted, rejected
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Validate events from Kafka and quarantine bad ones")
+    parser.add_argument("--bootstrap-servers", default=BOOTSTRAP_SERVERS)
+    parser.add_argument("--topic", default=TOPIC)
+    parser.add_argument("--rustfs-url", default=RUSTFS_URL)
+    parser.add_argument("--group-id", default="event-validator")
+    parser.add_argument("--max-idle-seconds", type=float, default=10)
+    args = parser.parse_args()
+
+    consumer = None
+    try:
+        client = make_rustfs_client(args.rustfs_url)
+        consumer = make_consumer(args.bootstrap_servers, args.topic, args.group_id)
+        accepted, rejected = process(consumer, client, args.max_idle_seconds)
+    except KeyboardInterrupt:
+        sys.exit("Stopped")
+    except Exception as error:  # connection problems to RustFS or Kafka
+        sys.exit(f"Error: {error}")
+    finally:
+        if consumer:
+            consumer.close()
+
+    print(f"Accepted {accepted} events, rejected {rejected} (quarantined in {BUCKET})")
+
+
+if __name__ == "__main__":
+    main()
