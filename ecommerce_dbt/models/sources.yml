@@ -1,0 +1,9 @@
+version: 2
+
+sources:
+  - name: warehouse
+    schema: main
+    description: Tables written by consumer.py
+    tables:
+      - name: raw_events
+        description: Every message seen. Only status = 'accepted' rows are loaded into clean_orders.

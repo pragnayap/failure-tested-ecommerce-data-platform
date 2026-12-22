@@ -1,0 +1,9 @@
+# Run dbt from this folder: dbt run --profiles-dir .
+# dbt models are written to the "dbt" schema, next to the pipeline's own tables.
+ecommerce_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../data/warehouse.duckdb
+      schema: dbt

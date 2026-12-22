@@ -4,3 +4,4 @@ pydantic
 pytest
 boto3
 duckdb
+dbt-duckdb

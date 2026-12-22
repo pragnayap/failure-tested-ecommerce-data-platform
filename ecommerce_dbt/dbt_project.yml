@@ -1,0 +1,11 @@
+name: ecommerce_dbt
+version: "1.0.0"
+profile: ecommerce_dbt
+model-paths: ["models"]
+test-paths: ["tests"]
+target-path: target
+clean-targets: ["target", "logs"]
+
+models:
+  ecommerce_dbt:
+    +materialized: table

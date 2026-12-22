@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: clean_orders
+    description: Validated, non-duplicate order events.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests: [not_null]
+      - name: event_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [order_created, order_updated, order_cancelled]
+
+  - name: daily_order_summary
+    columns:
+      - name: order_date
+        data_tests: [unique, not_null]
+
+  - name: customer_order_summary
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
