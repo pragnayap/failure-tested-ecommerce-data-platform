@@ -7,20 +7,28 @@ from pathlib import Path
 
 import pytest
 
+PROJECT = Path(__file__).resolve().parents[1]
+DAGS = PROJECT / "dags"
+
+# Airflow reads its configuration when it is first imported, so the environment must be
+# set before that. Force the project's own Airflow home: a shell that points AIRFLOW_HOME
+# at another Airflow install makes the import fail halfway, and the retry then fails with
+# "Table 'xcom' is already defined".
+os.environ["AIRFLOW_HOME"] = str(PROJECT / ".airflow")
+os.environ["AIRFLOW__CORE__DAGS_FOLDER"] = str(DAGS)
+os.environ["AIRFLOW__CORE__LOAD_EXAMPLES"] = "False"
+
 pytest.importorskip("airflow")
-os.environ.setdefault("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
 
 from airflow.models import DagBag  # noqa: E402
 from airflow.utils.trigger_rule import TriggerRule  # noqa: E402
 
-DAGS = Path(__file__).resolve().parents[1] / "dags"
-
 
 @pytest.fixture(scope="module")
 def dag():
-    bag = DagBag(dag_folder=str(DAGS), include_examples=False)
+    bag = DagBag(dag_folder=str(DAGS), include_examples=False)  # parsed once for the module
     assert bag.import_errors == {}
-    return bag.get_dag("ecommerce_pipeline")
+    return bag.dags["ecommerce_pipeline"]  # in memory, so no metadata database is needed
 
 
 def test_tasks_run_in_pipeline_order(dag):

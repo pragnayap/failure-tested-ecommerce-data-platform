@@ -5,5 +5,5 @@ ecommerce_dbt:
   outputs:
     dev:
       type: duckdb
-      path: ../data/warehouse.duckdb
+      path: "{{ env_var('WAREHOUSE_PATH', '../data/warehouse.duckdb') }}"
       schema: dbt

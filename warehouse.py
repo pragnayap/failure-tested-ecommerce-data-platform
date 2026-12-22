@@ -1,11 +1,12 @@
 import json
+import os
 from datetime import timezone
 from pathlib import Path
 
 import duckdb
 
 SQL_DIR = Path(__file__).parent / "sql"
-DEFAULT_PATH = "data/warehouse.duckdb"
+DEFAULT_PATH = os.environ.get("WAREHOUSE_PATH", "data/warehouse.duckdb")  # env override is for tests
 POSTAGE_CODES = {"POST", "C2", "DOT"}
 MANUAL_CODES = {"M", "D", "BANK CHARGES", "AMAZONFEE"}
 

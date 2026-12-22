@@ -6,11 +6,17 @@
     python pipeline_steps.py status --run-id ID --status success|failed [--failed-tasks a,b]
 """
 import argparse
+import os
 import sys
 
 from consumer import RUSTFS_URL, consume_batch
-from producer import BOOTSTRAP_SERVERS, TOPIC
+from producer import BOOTSTRAP_SERVERS, TOPIC as DEFAULT_TOPIC
 from warehouse import DEFAULT_PATH, Warehouse
+
+
+# The environment overrides let the end-to-end tests use their own topic and consumer group.
+TOPIC = os.environ.get("PIPELINE_TOPIC", DEFAULT_TOPIC)
+GROUP_ID = os.environ.get("PIPELINE_GROUP_ID", "event-validator")
 
 
 def process(attempt, fail_first_attempts, max_idle_seconds, warehouse_path=DEFAULT_PATH):
@@ -18,7 +24,7 @@ def process(attempt, fail_first_attempts, max_idle_seconds, warehouse_path=DEFAU
     if attempt <= fail_first_attempts:
         raise RuntimeError(f"Controlled failure on attempt {attempt} (fail_first_attempts={fail_first_attempts})")
     accepted, rejected, tracker = consume_batch(
-        BOOTSTRAP_SERVERS, TOPIC, RUSTFS_URL, "event-validator", warehouse_path, max_idle_seconds
+        BOOTSTRAP_SERVERS, TOPIC, RUSTFS_URL, GROUP_ID, warehouse_path, max_idle_seconds
     )
     summary = tracker.summary()
     print(
